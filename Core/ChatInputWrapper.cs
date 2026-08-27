@@ -1,336 +1,275 @@
-using Dalamud.Game.Addon.Lifecycle;
-using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
-using Dalamud.Plugin.Services;
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Threading.Tasks;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
+using KamiToolKit.Controllers;
 
 namespace ChatInputSoftWrap.Core;
 
 /// <summary>
-/// Turns the game's own wrapping on for the chat input, grows the input upwards by the wrapped
-/// line count, and shortens the log panel by the same amount so its top edge stays put.
+/// Turns the game's own wrapping on for the chat input, grows the input upwards by the wrapped line
+/// count, and shortens the log panels by the same amount so their top edge stays put.
 /// </summary>
-public sealed unsafe class ChatInputWrapper : IDisposable
-{
-    private const string AddonName = "ChatLog";
-    private const string PanelAddonName = "ChatLogPanel_0";
+public class ChatInputWrapper : IAsyncDisposable {
+    private static readonly string[] PanelAddonNames = ["ChatLogPanel_0", "ChatLogPanel_1", "ChatLogPanel_2", "ChatLogPanel_3"];
+
     private const uint BackgroundNodeId = 17;
     private const uint ImeCandidateNodeId = 4;
-    private const uint MaxLine = 10;
+    private const uint MaxLine = 20;
 
-    private readonly IAddonLifecycle _addonLifecycle;
-    private readonly IGameGui _gameGui;
-    private readonly IPluginLog _log;
+    private AddonController<AddonChatLog>? chatLogController;
+    private List<ChatLogPanelResizer>? panelResizers;
 
-    private nint _savedFor;
-    private uint _savedMaxLine;
-    private TextInputFlags2 _savedFlags2;
-    private TextFlags _savedTextFlags;
-    private float _baseY;
-    private ushort _baseComponentHeight;
-    private ushort _baseBackgroundHeight;
-    private ushort _baseTextHeight;
-    private ushort _baseCollisionHeight;
-    private float _baseChannelTextY;
-    private float _baseCandidateX;
-    private float _baseCandidateY;
-    private bool _candidateMoved;
+    private int currentDelta;
+    private float lastTextWidth;
 
-    private int _generation;
-    private int _logGeneration;
-    private nint _logSavedFor;
-    private ushort _baseLogWidth;
-    private ushort _baseLogHeight;
+    private float textHeightGap;
+    private float channelTextGap;
+    private bool gapsKnown;
 
-    private int _appliedDelta;
+    private TextInputFlags2 savedFlags2;
+    private TextFlags savedTextFlags;
+    private uint savedMaxLine;
 
-    public ChatInputWrapper(IAddonLifecycle addonLifecycle, IGameGui gameGui, IPluginLog log)
-    {
-        _addonLifecycle = addonLifecycle;
-        _gameGui = gameGui;
-        _log = log;
+    private float baseCandidateX;
+    private float baseCandidateY;
+    private bool candidateMoved;
 
-        _addonLifecycle.RegisterListener(AddonEvent.PostSetup, AddonName, OnAddonSetup);
-        _addonLifecycle.RegisterListener(AddonEvent.PreFinalize, AddonName, OnAddonFinalize);
+    public async Task EnableAsync() {
+        panelResizers = [];
+        foreach (var addonName in PanelAddonNames) {
+            var resizer = new ChatLogPanelResizer(addonName);
+            panelResizers.Add(resizer);
+
+            await resizer.EnableAsync();
+        }
+
+        unsafe {
+            chatLogController = new AddonController<AddonChatLog> {
+                AddonName = "ChatLog",
+                OnSetup = SetupChatLog,
+                OnPreUpdate = UpdateChatLog,
+                OnDraw = ReapplyInputDelta,
+                OnFinalize = ResetChatLog,
+            };
+        }
+
+        await chatLogController.EnableAsync();
     }
 
-    /// <summary> A rebuilt addon carries stock values again, so the saved copy is stale. </summary>
-    private void OnAddonSetup(AddonEvent type, AddonArgs args)
-    {
-        _savedFor = 0;
-        _appliedDelta = 0;
-        Update();
+    public async ValueTask DisposeAsync() {
+        // Chat log first: it drives the updates that resize the panels.
+        await chatLogController.DisposeAsyncSafe();
+        chatLogController = null;
+
+        if (panelResizers is not null) {
+            foreach (var resizer in panelResizers) {
+                await resizer.DisposeAsync();
+            }
+        }
+
+        panelResizers = null;
     }
 
-    private void OnAddonFinalize(AddonEvent type, AddonArgs args)
-    {
-        _savedFor = 0;
-        _appliedDelta = 0;
+    private unsafe void SetupChatLog(AddonChatLog* addon) {
+        var textInput = addon->TextInput;
+        if (textInput is null) return;
+
+        var textNode = ((AtkComponentInputBase*)textInput)->AtkTextNode;
+        if (textNode is null) return;
+
+        savedFlags2 = textInput->ComponentTextData.Flags2;
+        savedTextFlags = textNode->TextFlags;
+        savedMaxLine = textInput->ComponentTextData.MaxLine;
+
+        // WordWrap alone wraps the display. MultiLine on the component would also let the user type
+        // newlines, which chat cannot send, so it is left off.
+        textInput->ComponentTextData.Flags2 = savedFlags2 | TextInputFlags2.WordWrap;
+        textInput->ComponentTextData.MaxLine = MaxLine;
+        textNode->TextFlags = savedTextFlags | TextFlags.WordWrap | TextFlags.MultiLine;
     }
 
-    public void Update()
-    {
-        var addon = GetAddon();
-        if (addon == null) return;
+    private unsafe void UpdateChatLog(AddonChatLog* addon) {
+        var textInput = addon->TextInput;
+        if (textInput is null) return;
 
-        var input = addon->TextInput;
-        if (input == null) return;
+        var textNode = ((AtkComponentInputBase*)textInput)->AtkTextNode;
+        if (textNode is null) return;
 
-        var textNode = ((AtkComponentInputBase*)input)->AtkTextNode;
-        var ownerNode = GetOwnerNode(input);
-        if (textNode == null || ownerNode == null) return;
+        // The game re-wraps the log text when the window is resized but not the input text, so the
+        // line count would be measured from a wrap that belongs to the old width.
+        var textWidth = ((AtkResNode*)textNode)->Size.X;
+        if (Math.Abs(textWidth - lastTextWidth) > 0.5f) {
+            lastTextWidth = textWidth;
+            textNode->ApplyTextFlow();
+        }
 
-        Save(addon, input, textNode, ownerNode);
-        ApplyFlags(input, textNode);
+        // Never taller than the room above it, so a narrow window cannot push the box past the top
+        // of the chat window.
+        var stockTop = ((AtkResNode*)addon->TabBarStartImageNode)->Y - ((AtkResNode*)((AtkComponentBase*)textInput)->OwnerNode)->Size.Y;
+        var delta = Math.Min(MeasureExtraHeight(textNode), (int)Math.Max(0.0f, stockTop));
 
-        ApplyDelta(Measure(textNode));
-        UpdateCandidateWindow(input);
-    }
+        // Written every frame rather than on change: the game rewrites parts of this layout on its
+        // own, and only the nodes it touches would be corrected otherwise.
+        currentDelta = delta;
 
-    private AddonChatLog* GetAddon() => _gameGui.GetAddonByName<AddonChatLog>(AddonName);
+        ApplyInputDelta(addon, delta);
+        ApplyPanelDelta(addon, delta);
 
-    private AddonChatLogPanel* GetPanel() => _gameGui.GetAddonByName<AddonChatLogPanel>(PanelAddonName);
-
-    private static AtkResNode* GetOwnerNode(AtkComponentTextInput* input)
-        => (AtkResNode*)((AtkComponentBase*)input)->OwnerNode;
-
-    private static AtkResNode* GetBackgroundNode(AtkComponentTextInput* input)
-        => ((AtkComponentBase*)input)->GetNodeById(BackgroundNodeId);
-
-    private void ApplyFlags(AtkComponentTextInput* input, AtkTextNode* textNode)
-    {
-        /* WordWrap alone wraps the display. MultiLine on the component would also let the user
-           type newlines, which chat cannot send, so it stays off. */
-        input->ComponentTextData.Flags2 = _savedFlags2 | TextInputFlags2.WordWrap;
-        input->ComponentTextData.MaxLine = MaxLine;
-        textNode->TextFlags = _savedTextFlags | TextFlags.WordWrap | TextFlags.MultiLine;
+        UpdateCandidateWindow(textInput);
     }
 
     /// <summary>
-    /// Extra height the wrapped text needs beyond the original single line. The measurement is
-    /// driven by the node width only, so growing the node does not feed back into it.
+    /// The game re-runs its own layout after the chat window has been resized, which lands after
+    /// the update pass and stretches the box back over the log. Writing it again before the frame
+    /// is drawn is what makes the box keep the height it was given.
     /// </summary>
-    private static int Measure(AtkTextNode* textNode)
-    {
+    private unsafe void ReapplyInputDelta(AddonChatLog* addon)
+        => ApplyInputDelta(addon, currentDelta);
+
+    private unsafe void ResetChatLog(AddonChatLog* addon) {
+        ApplyInputDelta(addon, 0);
+        gapsKnown = false;
+
+        var textInput = addon->TextInput;
+        if (textInput is null) return;
+
+        var textNode = ((AtkComponentInputBase*)textInput)->AtkTextNode;
+        if (textNode is not null) {
+            textNode->TextFlags = savedTextFlags;
+        }
+
+        textInput->ComponentTextData.Flags2 = savedFlags2;
+        textInput->ComponentTextData.MaxLine = savedMaxLine;
+
+        if (candidateMoved) {
+            var candidate = ((AtkComponentBase*)textInput)->GetNodeById(ImeCandidateNodeId);
+            if (candidate is not null) {
+                candidate->Position = new Vector2(baseCandidateX, baseCandidateY);
+            }
+
+            candidateMoved = false;
+        }
+    }
+
+    /// <summary>
+    /// Extra height the wrapped text needs beyond the original single line. The measurement follows
+    /// from the node width only, so growing the node does not feed back into it.
+    /// </summary>
+    private static unsafe int MeasureExtraHeight(AtkTextNode* textNode) {
         ushort width = 0, height = 0;
         textNode->GetTextDrawSize(&width, &height);
 
         var spacing = Math.Max((ushort)1, textNode->LineSpacing);
         var lines = Math.Clamp((height + spacing / 2) / spacing, 1, (int)MaxLine);
+
         return (lines - 1) * spacing;
     }
 
-    private void Save(AddonChatLog* addon, AtkComponentTextInput* input, AtkTextNode* textNode, AtkResNode* ownerNode)
-    {
-        /* A height we did not write means the game rebuilt or resized the addon under us,
-           so whatever is there now is the new stock value. */
-        var stillOurs = _savedFor == (nint)input &&
-                        ownerNode->Height == _baseComponentHeight + _appliedDelta;
-        if (stillOurs) return;
-
-        _savedFor = (nint)input;
-        _appliedDelta = 0;
-        _generation++;
-        _savedMaxLine = input->ComponentTextData.MaxLine;
-        _savedFlags2 = input->ComponentTextData.Flags2;
-        _savedTextFlags = textNode->TextFlags;
-
-        _baseY = ownerNode->Y;
-        _baseComponentHeight = ownerNode->Height;
-        _baseTextHeight = ((AtkResNode*)textNode)->Height;
-
-        var background = GetBackgroundNode(input);
-        _baseBackgroundHeight = background == null ? (ushort)0 : background->Height;
-
-        var collision = (AtkResNode*)((AtkComponentInputBase*)input)->CollisionNode;
-        _baseCollisionHeight = collision == null ? (ushort)0 : collision->Height;
-
-        var channelText = (AtkResNode*)addon->CurrentChannelTextNode;
-        _baseChannelTextY = channelText == null ? 0 : channelText->Y;
-
-        _log.Debug($"Saved chat input state: MaxLine={_savedMaxLine} Flags2=0x{(byte)_savedFlags2:X2} " +
-                   $"TextFlags=0x{(ushort)_savedTextFlags:X4} y={_baseY} h={_baseComponentHeight}");
-    }
-
-    private void ApplyDelta(int delta)
-    {
-        var addon = GetAddon();
-        if (addon == null) return;
-
-        var input = addon->TextInput;
-        if (input == null) return;
-
-        var ownerNode = GetOwnerNode(input);
-        var textNode = (AtkResNode*)((AtkComponentInputBase*)input)->AtkTextNode;
-        if (ownerNode == null || textNode == null) return;
-
-        /* Grows upward: the tab row sits directly below at y=284. */
-        ownerNode->SetYFloat(_baseY - delta);
-        ownerNode->SetHeight((ushort)(_baseComponentHeight + delta));
-        textNode->SetHeight((ushort)(_baseTextHeight + delta));
-
-        var background = GetBackgroundNode(input);
-        if (background != null) background->SetHeight((ushort)(_baseBackgroundHeight + delta));
-
-        var collision = (AtkResNode*)((AtkComponentInputBase*)input)->CollisionNode;
-        if (collision != null) collision->SetHeight((ushort)(_baseCollisionHeight + delta));
-
-        /* The channel name sits at the old top edge and would end up inside the grown box. */
-        var channelText = (AtkResNode*)addon->CurrentChannelTextNode;
-        if (channelText != null) channelText->SetYFloat(_baseChannelTextY - delta);
-
-        ApplyLogDelta(delta);
-
-        _appliedDelta = delta;
-    }
-
     /// <summary>
-    /// The log area is resized through the addon's own SetSize, the same path the resize handle
-    /// uses, so the panel lays out its text area, scroll bar and background itself. Patching those
-    /// nodes by hand does not hold: the panel owns their geometry and rebuilds it.
+    /// Moves the input component up by the wrapped line count and grows what is drawn in it, while
+    /// leaving the component's own height alone.
+    ///
+    /// The window height the game works out is background + input height + tab row, and it works it
+    /// out again whenever the window is resized. A taller component there is added to the window,
+    /// which pushes the tab row and the dropdown down with it. Keeping the height it expects while
+    /// moving the component is what makes the box grow without the rest of the window following.
+    ///
+    /// The component is what moves, not what is inside it: the game places the caret and works out
+    /// what a click landed on from a fixed origin in the component, so what is drawn has to keep
+    /// the position it has within it.
     /// </summary>
-    private void ApplyLogDelta(int delta)
-    {
-        var panel = (AtkUnitBase*)GetPanel();
-        if (panel == null || panel->RootNode == null) return;
+    private unsafe void ApplyInputDelta(AddonChatLog* addon, int delta) {
+        var textInput = addon->TextInput;
+        if (textInput is null) return;
 
-        /* Re-read the stock size only when the chat input itself was re-based, never from a size
-           this class wrote, so the saved values cannot drift. */
-        if (_logSavedFor != (nint)panel || _logGeneration != _generation)
-        {
-            _logSavedFor = (nint)panel;
-            _logGeneration = _generation;
-            _baseLogWidth = panel->RootNode->Width;
-            _baseLogHeight = panel->RootNode->Height;
+        var component = (AtkComponentBase*)textInput;
+        var componentNode = (AtkResNode*)component->OwnerNode;
+        var textNode = (AtkResNode*)((AtkComponentInputBase*)textInput)->AtkTextNode;
+        var background = component->GetNodeById(BackgroundNodeId);
+        var tabRow = (AtkResNode*)addon->TabBarStartImageNode;
+        var channelText = (AtkResNode*)addon->CurrentChannelTextNode;
+
+        if (componentNode is null || textNode is null || background is null || tabRow is null) return;
+
+        // The box sits on the tab row, and its height is never written here, so where it belongs
+        // follows from the two of them without anything being remembered.
+        var stockHeight = componentNode->Size.Y;
+        var stockTop = tabRow->Y - stockHeight;
+
+        componentNode->Position = new Vector2(componentNode->X, stockTop - delta);
+
+        // The background covers the box exactly, in every state the game leaves it in, so it needs
+        // nothing measured.
+        background->Size = new Vector2(background->Size.X, stockHeight + delta);
+
+        // How much shorter the text is than the box, read while the box is not grown. A text node
+        // taller than the box it sits in is one this grew on an earlier frame and has not put back
+        // yet, and measuring that would bake the growth in permanently.
+        if (delta is 0 && textNode->Size.Y <= stockHeight) {
+            textHeightGap = stockHeight - textNode->Size.Y;
+            channelTextGap = channelText is null ? 0.0f : stockTop - channelText->Y;
+            gapsKnown = true;
         }
 
-        var height = (ushort)Math.Max(1, _baseLogHeight - delta);
-        if (panel->RootNode->Height == height) return;
+        if (!gapsKnown) return;
 
-        panel->SetSize(_baseLogWidth, height);
-        RelayoutScrollBar();
+        // No collision node of its own: the text node is what the game hits, so it must not be
+        // grown twice.
+        textNode->Size = new Vector2(textNode->Size.X, stockHeight - textHeightGap + delta);
+
+        // The channel name sits at the old top edge and would end up inside the grown box.
+        if (channelText is not null) {
+            channelText->Position = new Vector2(channelText->X, stockTop - delta - channelTextGap);
+        }
     }
 
-    /// <summary>
-    /// The panel rebuilds its scroll bar only when the displayable line count it has cached stops
-    /// matching what the text node height gives. A log line is 16px and an input line is 14px, so
-    /// some steps land on the same count and the thumb keeps the previous travel. Poisoning the
-    /// cache makes the panel rebuild on its next update, which is the path that gets it right.
-    /// </summary>
-    private void RelayoutScrollBar()
-    {
-        var panel = GetPanel();
-        if (panel == null) return;
+    private unsafe void ApplyPanelDelta(AddonChatLog* addon, int delta) {
+        if (panelResizers is null) return;
 
-        var chatText = panel->LogViewer.ChatText;
-        if (chatText == null) return;
+        var textInput = addon->TextInput;
+        var tabRow = (AtkResNode*)addon->TabBarStartImageNode;
+        if (textInput is null || tabRow is null) return;
 
-        /* Offset from the count the panel is about to arrive at, not from the one it holds:
-           shrinking raises the count by one, so bumping the held value lands on the new value
-           and reads as unchanged. */
-        var spacing = Math.Max((ushort)1, chatText->LineSpacing);
-        var lines = (ushort)(((AtkResNode*)chatText)->Height / spacing);
-        panel->LogViewer.DisplayableLineCount = (ushort)(lines + 1);
+        var componentNode = (AtkResNode*)((AtkComponentBase*)textInput)->OwnerNode;
+        if (componentNode is null) return;
+
+        var stockTop = tabRow->Y - componentNode->Size.Y;
+
+        foreach (var resizer in panelResizers) {
+            resizer.Apply(stockTop, delta);
+        }
     }
 
     /// <summary>
     /// The game pins the IME candidate list above the top edge of the input, which is far from the
     /// caret once the box is several lines tall. Follow the caret instead.
     /// </summary>
-    private void UpdateCandidateWindow(AtkComponentTextInput* input)
-    {
-        var candidate = ((AtkComponentBase*)input)->GetNodeById(ImeCandidateNodeId);
-        if (candidate == null) return;
+    private unsafe void UpdateCandidateWindow(AtkComponentTextInput* textInput) {
+        var candidate = ((AtkComponentBase*)textInput)->GetNodeById(ImeCandidateNodeId);
+        if (candidate is null) return;
 
-        if (!candidate->IsVisible())
-        {
-            _candidateMoved = false;
+        if (!candidate->IsVisible()) {
+            candidateMoved = false;
             return;
         }
 
-        var cursor = ((AtkComponentInputBase*)input)->CursorContainer;
-        if (cursor == null) return;
+        var cursor = ((AtkComponentInputBase*)textInput)->CursorContainer;
+        if (cursor is null) return;
 
-        if (!_candidateMoved)
-        {
-            _candidateMoved = true;
-            _baseCandidateX = candidate->X;
-            _baseCandidateY = candidate->Y;
+        if (!candidateMoved) {
+            candidateMoved = true;
+            baseCandidateX = candidate->X;
+            baseCandidateY = candidate->Y;
         }
 
-        var ownerNode = GetOwnerNode(input);
-        var limit = ownerNode == null ? 0 : ownerNode->Width - candidate->Width;
-        var x = Math.Clamp(cursor->X, 0, Math.Max(0, limit));
+        var inputNode = (AtkResNode*)((AtkComponentBase*)textInput)->OwnerNode;
+        var limit = inputNode is null ? 0.0f : inputNode->Size.X - candidate->Size.X;
 
-        candidate->SetPositionFloat(x, cursor->Y - candidate->Height);
-    }
-
-    private void RestoreLog()
-    {
-        if (_logSavedFor == 0) return;
-
-        var panel = (AtkUnitBase*)GetPanel();
-        if (panel != null && (nint)panel == _logSavedFor && panel->RootNode != null)
-        {
-            panel->SetSize(_baseLogWidth, _baseLogHeight);
-            RelayoutScrollBar();
-        }
-
-        _logSavedFor = 0;
-    }
-
-    public void Restore()
-    {
-        RestoreLog();
-
-        if (_savedFor == 0) return;
-
-        var addon = GetAddon();
-        var input = addon == null ? null : addon->TextInput;
-        if (input != null && (nint)input == _savedFor)
-        {
-            var textNode = ((AtkComponentInputBase*)input)->AtkTextNode;
-            var ownerNode = GetOwnerNode(input);
-
-            input->ComponentTextData.Flags2 = _savedFlags2;
-            input->ComponentTextData.MaxLine = _savedMaxLine;
-            if (textNode != null)
-            {
-                textNode->TextFlags = _savedTextFlags;
-                ((AtkResNode*)textNode)->SetHeight(_baseTextHeight);
-            }
-
-            if (ownerNode != null)
-            {
-                ownerNode->SetYFloat(_baseY);
-                ownerNode->SetHeight(_baseComponentHeight);
-            }
-
-            var background = GetBackgroundNode(input);
-            if (background != null) background->SetHeight(_baseBackgroundHeight);
-
-            var collision = (AtkResNode*)((AtkComponentInputBase*)input)->CollisionNode;
-            if (collision != null) collision->SetHeight(_baseCollisionHeight);
-
-            var channelText = (AtkResNode*)addon->CurrentChannelTextNode;
-            if (channelText != null) channelText->SetYFloat(_baseChannelTextY);
-
-            if (_candidateMoved)
-            {
-                var candidate = ((AtkComponentBase*)input)->GetNodeById(ImeCandidateNodeId);
-                if (candidate != null) candidate->SetPositionFloat(_baseCandidateX, _baseCandidateY);
-            }
-        }
-
-        _savedFor = 0;
-        _appliedDelta = 0;
-        _candidateMoved = false;
-    }
-
-    public void Dispose()
-    {
-        _addonLifecycle.UnregisterListener(OnAddonSetup);
-        _addonLifecycle.UnregisterListener(OnAddonFinalize);
-        Restore();
+        candidate->Position = new Vector2(
+            Math.Clamp(cursor->X, 0.0f, Math.Max(0.0f, limit)),
+            cursor->Y - candidate->Size.Y);
     }
 }

@@ -2,7 +2,7 @@
   "Author": "twelvehouse",
   "Name": "ChatInputSoftWrap",
   "InternalName": "ChatInputSoftWrap",
-  "AssemblyVersion": "1.0.0.0",
+  "AssemblyVersion": "1.1.0.0",
   "Description": "Soft-wraps the chat input box, growing it to fit.",
   "ApplicableVersion": "any",
   "Punchline": "Soft-wraps the chat input box.",
