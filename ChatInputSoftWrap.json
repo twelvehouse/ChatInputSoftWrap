@@ -1,0 +1,16 @@
+{
+  "Author": "twelvehouse",
+  "Name": "ChatInputSoftWrap",
+  "InternalName": "ChatInputSoftWrap",
+  "AssemblyVersion": "1.0.0.0",
+  "Description": "Soft-wraps the chat input box, growing it to fit.",
+  "ApplicableVersion": "any",
+  "Punchline": "Soft-wraps the chat input box.",
+  "RepoUrl": "https://github.com/twelvehouse/ChatInputSoftWrap",
+  "Tags": [
+    "chat",
+    "input",
+    "ui",
+    "wrap"
+  ]
+}
