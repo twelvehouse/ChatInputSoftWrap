@@ -11,7 +11,7 @@ namespace ChatInputSoftWrap.Core;
 /// Shortens one chat log panel so the grown chat input does not cover it. Docked panels all share
 /// the main window, so every one of them has to be kept in step, not just the visible one.
 /// </summary>
-public class ChatLogPanelResizer : IAsyncDisposable {
+public class ChatLogPanelResizer : IDisposable {
     private readonly string addonName;
     private readonly AddonController<AddonChatLogPanel> addonController;
 
@@ -31,8 +31,8 @@ public class ChatLogPanelResizer : IAsyncDisposable {
     public async Task EnableAsync()
         => await addonController.EnableAsync();
 
-    public async ValueTask DisposeAsync()
-        => await addonController.DisposeAsyncSafe();
+    public void Dispose()
+        => addonController.Dispose();
 
     /// <summary>
     /// Ends the panel where the input box begins, so the window height the game works out - log

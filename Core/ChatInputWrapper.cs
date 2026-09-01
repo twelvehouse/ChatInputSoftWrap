@@ -12,7 +12,7 @@ namespace ChatInputSoftWrap.Core;
 /// Turns the game's own wrapping on for the chat input, grows the input upwards by the wrapped line
 /// count, and shortens the log panels by the same amount so their top edge stays put.
 /// </summary>
-public class ChatInputWrapper : IAsyncDisposable {
+public class ChatInputWrapper : IDisposable {
     private static readonly string[] PanelAddonNames = ["ChatLogPanel_0", "ChatLogPanel_1", "ChatLogPanel_2", "ChatLogPanel_3"];
 
     private const uint BackgroundNodeId = 17;
@@ -59,14 +59,14 @@ public class ChatInputWrapper : IAsyncDisposable {
         await chatLogController.EnableAsync();
     }
 
-    public async ValueTask DisposeAsync() {
+    public void Dispose() {
         // Chat log first: it drives the updates that resize the panels.
-        await chatLogController.DisposeAsyncSafe();
+        chatLogController?.Dispose();
         chatLogController = null;
 
         if (panelResizers is not null) {
             foreach (var resizer in panelResizers) {
-                await resizer.DisposeAsync();
+                resizer.Dispose();
             }
         }
 

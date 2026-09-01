@@ -16,8 +16,11 @@ public sealed class Plugin : IDalamudPlugin {
         wrapper.EnableAsync().GetAwaiter().GetResult();
     }
 
+    // Dalamud marshals Dispose onto the framework thread, so blocking here on work that itself
+    // needs that thread deadlocks it and the game never finishes shutting down. Teardown is
+    // synchronous for that reason; only the constructor, which runs off it, can await.
     public void Dispose() {
-        wrapper.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        wrapper.Dispose();
         KamiToolKitLibrary.Cleanup();
     }
 }
