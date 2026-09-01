@@ -1,5 +1,6 @@
 using ChatInputSoftWrap.Core;
 using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
 using KamiToolKit;
 
 namespace ChatInputSoftWrap;
@@ -16,10 +17,12 @@ public sealed class Plugin : IDalamudPlugin {
         wrapper.EnableAsync().GetAwaiter().GetResult();
     }
 
-    // Dalamud marshals Dispose onto the framework thread, so blocking here on work that itself
-    // needs that thread deadlocks it and the game never finishes shutting down. Teardown is
-    // synchronous for that reason; only the constructor, which runs off it, can await.
-    public void Dispose() {
+    // Runs inline when already on the framework thread and marshals onto it otherwise, so teardown
+    // reaches the nodes on the right thread without ever waiting on the thread it is running on.
+    public void Dispose()
+        => IFramework.Get().RunOnFrameworkThread(DisposeCore).GetAwaiter().GetResult();
+
+    private void DisposeCore() {
         wrapper.Dispose();
         KamiToolKitLibrary.Cleanup();
     }
