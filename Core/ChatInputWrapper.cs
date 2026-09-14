@@ -1,7 +1,4 @@
-using System;
-using System.Collections.Generic;
 using System.Numerics;
-using System.Threading.Tasks;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using KamiToolKit.Controllers;
@@ -12,7 +9,9 @@ namespace ChatInputSoftWrap.Core;
 /// Turns the game's own wrapping on for the chat input, grows the input upwards by the wrapped line
 /// count, and shortens the log panels by the same amount so their top edge stays put.
 /// </summary>
-public class ChatInputWrapper : IDisposable {
+public class ChatInputWrapper(Configuration configuration) : IDisposable {
+    private Configuration Configuration { get; } = configuration;
+
     private static readonly string[] PanelAddonNames = ["ChatLogPanel_0", "ChatLogPanel_1", "ChatLogPanel_2", "ChatLogPanel_3"];
 
     private const uint BackgroundNodeId = 17;
@@ -29,6 +28,7 @@ public class ChatInputWrapper : IDisposable {
     private float channelTextGap;
     private bool gapsKnown;
 
+    private TextInputFlags1 savedFlags1;
     private TextInputFlags2 savedFlags2;
     private TextFlags savedTextFlags;
     private uint savedMaxLine;
@@ -80,6 +80,7 @@ public class ChatInputWrapper : IDisposable {
         var textNode = ((AtkComponentInputBase*)textInput)->AtkTextNode;
         if (textNode is null) return;
 
+        savedFlags1 = textInput->ComponentTextData.Flags1;
         savedFlags2 = textInput->ComponentTextData.Flags2;
         savedTextFlags = textNode->TextFlags;
         savedMaxLine = textInput->ComponentTextData.MaxLine;
@@ -97,6 +98,11 @@ public class ChatInputWrapper : IDisposable {
 
         var textNode = ((AtkComponentInputBase*)textInput)->AtkTextNode;
         if (textNode is null) return;
+
+        /* The game sets this flag back every frame. */
+        if (Configuration.ArrowKeyLineMovement) {
+            textInput->ComponentTextData.Flags1 &= ~TextInputFlags1.EnableHistory;
+        }
 
         // The game re-wraps the log text when the window is resized but not the input text, so the
         // line count would be measured from a wrap that belongs to the old width.
@@ -141,6 +147,7 @@ public class ChatInputWrapper : IDisposable {
             textNode->TextFlags = savedTextFlags;
         }
 
+        textInput->ComponentTextData.Flags1 = savedFlags1;
         textInput->ComponentTextData.Flags2 = savedFlags2;
         textInput->ComponentTextData.MaxLine = savedMaxLine;
 
